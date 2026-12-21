@@ -53,14 +53,22 @@ class MainWindow(QMainWindow):
         for group in TOOL_GROUPS:
             card = GroupCard(group, self._container)
             for btn in card.buttons:
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 btn.clicked.connect(lambda _checked=False, b=btn: self._on_button_clicked(b))
                 self._buttons.append(btn)
                 key = btn.mnemonic_char.upper()
                 if key and key not in used_mnemonics:
                     used_mnemonics.add(key)
-                    shortcut = QShortcut(QKeySequence(f"Alt+{key}"), self)
-                    shortcut.activated.connect(lambda b=btn: self._on_button_clicked(b))
-                    self._shortcuts.append(shortcut)
+                    # Hỗ trợ gõ trực tiếp phím gạch chân (không cần giữ Alt) và Alt+phím
+                    direct_shortcut = QShortcut(QKeySequence(key), self)
+                    direct_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+                    direct_shortcut.activated.connect(lambda b=btn: self._on_button_clicked(b))
+                    self._shortcuts.append(direct_shortcut)
+
+                    alt_shortcut = QShortcut(QKeySequence(f"Alt+{key}"), self)
+                    alt_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+                    alt_shortcut.activated.connect(lambda b=btn: self._on_button_clicked(b))
+                    self._shortcuts.append(alt_shortcut)
             self._cards.append(card)
             container_layout.addWidget(card)
 

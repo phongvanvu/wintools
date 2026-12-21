@@ -153,7 +153,6 @@ TOOL_GROUPS: tuple[ToolGroup, ...] = (
                     "Xuất ra thư mục sao lưu (.xml) do người dùng chọn",
                     "Hỗ trợ khôi phục lại toàn bộ profile từ file đã lưu",
                 ),
-                default_focused=True,
             ),
             ToolItem(
                 id="backup_driver",
