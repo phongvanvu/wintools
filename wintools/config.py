@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from wintools import __version__
 
-APP_TITLE = "Tiện ích hỗ trợ cài đặt Windows - Office v1.0.0"
+
+APP_TITLE = f"Tiện ích hỗ trợ cài đặt Windows - Office v{__version__}"
 APP_SUBTITLE = "Hãy sử dụng phần mềm có bản quyền hợp pháp, giấy tờ đầy đủ"
 MARQUEE_TEXT = (
     "Công cụ chỉ hỗ trợ cài đặt Windows, Office và các phần mềm miễn phí, "

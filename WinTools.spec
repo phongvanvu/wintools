@@ -1,5 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
+import re
+from pathlib import Path
 
+_init_text = Path("wintools/__init__.py").read_text(encoding="utf-8")
+_match = re.search(r'__version__\s*=\s*"([^"]+)"', _init_text)
+APP_VERSION = _match.group(1) if _match else "0.0.0"
 
 a = Analysis(
     ['main.py'],
@@ -22,7 +27,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='WinTools',
+    name=f'WinTools-v{APP_VERSION}',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
