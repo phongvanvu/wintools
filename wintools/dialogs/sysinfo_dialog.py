@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
+import tempfile
+import urllib.request
 import webbrowser
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -327,17 +331,22 @@ $dispVer = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
 
 def _find_exe(exe_names: list[str]) -> str | None:
     """Tìm file thực thi trong PATH và các thư mục cài đặt phổ biến."""
+    tools_dir = os.path.join(os.environ.get("LOCALAPPDATA", ""), "WinTools")
     for name in exe_names:
         found = shutil.which(name)
         if found:
             return found
         for base in (
+            tools_dir,
             os.environ.get("ProgramFiles", ""),
             os.environ.get("ProgramFiles(x86)", ""),
             os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
         ):
             if not base or not os.path.isdir(base):
                 continue
+            direct = os.path.join(base, name)
+            if os.path.isfile(direct):
+                return direct
             for root_dir in os.listdir(base):
                 candidate = os.path.join(base, root_dir, name)
                 if os.path.isfile(candidate):
@@ -379,50 +388,102 @@ def collect_quick_info() -> SystemInfoData:
     )
 
 
+def _download_cpuz_portable() -> str | None:
+    """Tải trực tiếp bản portable CPU-Z chính thức từ CPUID và giải nén vào %LOCALAPPDATA%\\WinTools\\cpuz."""
+    target_dir = os.path.join(os.environ.get("LOCALAPPDATA", ""), "WinTools", "cpuz")
+    os.makedirs(target_dir, exist_ok=True)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+    zip_urls: list[str] = []
+    try:
+        req = urllib.request.Request("https://www.cpuid.com/softwares/cpu-z.html", headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+        matches = re.findall(r"https://download\.cpuid\.com/cpu-z/cpu-z_[0-9.]+-en\.zip", page)
+        zip_urls.extend(dict.fromkeys(matches))
+    except OSError:
+        pass
+    # Đường dẫn dự phòng nếu không lấy được trang chủ
+    zip_urls.append("https://download.cpuid.com/cpu-z/cpu-z_2.15-en.zip")
+
+    for url in zip_urls:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+                tmp_path = tmp.name
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            with zipfile.ZipFile(tmp_path, "r") as zf:
+                zf.extractall(target_dir)
+            os.remove(tmp_path)
+            for name in ("cpuz_x64.exe", "cpuz_x32.exe", "cpuz.exe"):
+                candidate = os.path.join(target_dir, name)
+                if os.path.isfile(candidate):
+                    return candidate
+        except (OSError, zipfile.BadZipFile):
+            try:
+                if "tmp_path" in locals() and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            continue
+    return None
+
+
 class _CpuzInstallWorker(QThread):
     status_changed = Signal(str)
     finished_install = Signal(bool, str)
 
     def run(self) -> None:
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        exe = _find_exe(["cpuz.exe", "cpuz_x64.exe"])
+        exe = _find_exe(["cpuz_x64.exe", "cpuz.exe", "cpuz_x32.exe"])
         if exe:
             subprocess.Popen([exe])
             self.finished_install.emit(True, "Đã mở CPU-Z.")
             return
 
-        self.status_changed.emit("Đang cài CPU-Z...")
-        try:
-            proc = subprocess.run(
-                [
-                    "winget",
-                    "install",
-                    "--id",
-                    "CPUID.CPU-Z",
-                    "-e",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-                creationflags=creation_flags,
-            )
-            exe = _find_exe(["cpuz.exe", "cpuz_x64.exe"])
-            if exe:
-                subprocess.Popen([exe])
-                self.finished_install.emit(True, "Đã cài và mở CPU-Z.")
-                return
-            if proc.returncode == 0:
-                self.finished_install.emit(True, "Đã cài CPU-Z xong.")
-                return
-        except (OSError, subprocess.SubprocessError):
-            pass
+        # Thử cài bằng winget nếu máy có sẵn
+        if shutil.which("winget"):
+            self.status_changed.emit("Đang cài CPU-Z...")
+            try:
+                proc = subprocess.run(
+                    [
+                        "winget",
+                        "install",
+                        "--id",
+                        "CPUID.CPU-Z",
+                        "-e",
+                        "--silent",
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    creationflags=creation_flags,
+                )
+                exe = _find_exe(["cpuz_x64.exe", "cpuz.exe", "cpuz_x32.exe"])
+                if exe:
+                    subprocess.Popen([exe])
+                    self.finished_install.emit(True, "Đã cài và mở CPU-Z.")
+                    return
+                if proc.returncode == 0:
+                    self.finished_install.emit(True, "Đã cài CPU-Z xong.")
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
 
-        self.finished_install.emit(False, "Không thể cài tự động qua winget.")
+        # Dự phòng: tải trực tiếp bản portable chính thức từ CPUID (không cần winget)
+        self.status_changed.emit("Đang tải CPU-Z...")
+        exe = _download_cpuz_portable()
+        if exe:
+            subprocess.Popen([exe])
+            self.finished_install.emit(True, "Đã tải và mở CPU-Z.")
+            return
+
+        self.finished_install.emit(False, "Không thể cài/tải tự động CPU-Z.")
 
 
 class _SysInfoWorker(QThread):
