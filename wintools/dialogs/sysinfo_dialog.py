@@ -212,10 +212,11 @@ try {
 } catch {
     $sb = 'OFF'
 }
-$bl = 'OFF'
+$bl = 'UNKNOWN'
 try {
-    $blVol = Get-BitLockerVolume -MountPoint 'C:'
-    if ($blVol -and $blVol.ProtectionStatus -eq 'On') { $bl = 'ON' }
+    $blOut = manage-bde -status C: 2>$null
+    if ($blOut -match 'Protection On|Bật') { $bl = 'ON' }
+    elseif ($blOut -match 'Protection Off|Tắt') { $bl = 'OFF' }
 } catch {
     $bl = 'UNKNOWN'
 }
@@ -324,27 +325,104 @@ $dispVer = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
     return data
 
 
-def _launch_or_open(exe_names: list[str], url: str) -> None:
+def _find_exe(exe_names: list[str]) -> str | None:
+    """Tìm file thực thi trong PATH và các thư mục cài đặt phổ biến."""
     for name in exe_names:
         found = shutil.which(name)
         if found:
-            try:
-                subprocess.Popen([found])
-                return
-            except OSError:
-                pass
-        for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
-            if not base:
+            return found
+        for base in (
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("ProgramFiles(x86)", ""),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
+        ):
+            if not base or not os.path.isdir(base):
                 continue
-            for root_dir in os.listdir(base) if os.path.isdir(base) else []:
+            for root_dir in os.listdir(base):
                 candidate = os.path.join(base, root_dir, name)
                 if os.path.isfile(candidate):
-                    try:
-                        subprocess.Popen([candidate])
-                        return
-                    except OSError:
-                        pass
+                    return candidate
+    return None
+
+
+def _launch_or_open(exe_names: list[str], url: str) -> None:
+    found = _find_exe(exe_names)
+    if found:
+        try:
+            subprocess.Popen([found])
+            return
+        except OSError:
+            pass
     webbrowser.open(url)
+
+
+def collect_quick_info() -> SystemInfoData:
+    """Lấy ngay thông tin cơ bản bằng Python thuần (< 50ms) để hiển thị tức thì."""
+    uname = platform.uname()
+    mem = psutil.virtual_memory()
+    cores = psutil.cpu_count(logical=False) or 0
+    threads = psutil.cpu_count(logical=True) or 0
+    bat = psutil.sensors_battery()
+    if bat is None:
+        bat_text = "Chưa nhận diện được Pin (PC Desktop)"
+    else:
+        state = "Đang sạc" if bat.power_plugged else "Đang dùng Pin"
+        bat_text = f"Dung lượng hiện tại: {bat.percent:.0f}% ({state})"
+
+    return SystemInfoData(
+        hostname=uname.node,
+        os_text=f"{uname.system} {uname.release} ({uname.machine}) - Build {uname.version}",
+        cpu_name=uname.processor or "Đang đọc CPU...",
+        cpu_detail=f"{cores} Nhân / {threads} Luồng",
+        battery_text=bat_text,
+        ram_total_gb=mem.total / (1024**3),
+    )
+
+
+class _CpuzInstallWorker(QThread):
+    status_changed = Signal(str)
+    finished_install = Signal(bool, str)
+
+    def run(self) -> None:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        exe = _find_exe(["cpuz.exe", "cpuz_x64.exe"])
+        if exe:
+            subprocess.Popen([exe])
+            self.finished_install.emit(True, "Đã mở CPU-Z.")
+            return
+
+        self.status_changed.emit("Đang cài CPU-Z...")
+        try:
+            proc = subprocess.run(
+                [
+                    "winget",
+                    "install",
+                    "--id",
+                    "CPUID.CPU-Z",
+                    "-e",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=creation_flags,
+            )
+            exe = _find_exe(["cpuz.exe", "cpuz_x64.exe"])
+            if exe:
+                subprocess.Popen([exe])
+                self.finished_install.emit(True, "Đã cài và mở CPU-Z.")
+                return
+            if proc.returncode == 0:
+                self.finished_install.emit(True, "Đã cài CPU-Z xong.")
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        self.finished_install.emit(False, "Không thể cài tự động qua winget.")
 
 
 class _SysInfoWorker(QThread):
@@ -542,8 +620,14 @@ class SysInfoDialog(QDialog):
             f"QPushButton:hover {{ background-color: {theme.btn_bg_hover}; border-color: {theme.btn_border_hover}; }}"
         )
 
+        self._cpuz_worker: _CpuzInstallWorker | None = None
+        self._cpuz_btn = QPushButton("CPUZ", self._container)
+        self._cpuz_btn.setStyleSheet(btn_style)
+        self._cpuz_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cpuz_btn.clicked.connect(self._handle_cpuz)
+        btn_row.addWidget(self._cpuz_btn, 1)
+
         actions = [
-            ("CPUZ", lambda: _launch_or_open(["cpuz.exe", "cpuz_x64.exe"], "https://www.cpuid.com/softwares/cpu-z.html")),
             ("HWInfo", lambda: _launch_or_open(["HWiNFO64.exe", "HWiNFO32.exe"], "https://www.hwinfo.com/download/")),
             ("HDSentinel", lambda: _launch_or_open(["HDSentinel.exe"], "https://www.hdsentinel.com/download.php")),
             ("Web hãng", self._open_vendor_web),
@@ -575,9 +659,27 @@ class SysInfoDialog(QDialog):
         self._load_info()
 
     def _load_info(self) -> None:
+        # Giai đoạn 1: hiển thị ngay thông tin cơ bản (< 50ms)
+        self._apply_data(collect_quick_info())
+        # Giai đoạn 2: nạp đầy đủ phần cứng qua CIM ở luồng nền
         self._worker = _SysInfoWorker(self)
         self._worker.finished_data.connect(self._apply_data)
         self._worker.start()
+
+    def _handle_cpuz(self) -> None:
+        self._cpuz_btn.setEnabled(False)
+        self._cpuz_btn.setText("Kiểm tra...")
+        self._cpuz_worker = _CpuzInstallWorker(self)
+        self._cpuz_worker.status_changed.connect(self._cpuz_btn.setText)
+        self._cpuz_worker.finished_install.connect(self._on_cpuz_done)
+        self._cpuz_worker.start()
+
+    def _on_cpuz_done(self, ok: bool, msg: str) -> None:
+        self._cpuz_btn.setEnabled(True)
+        self._cpuz_btn.setText("CPUZ")
+        if not ok:
+            webbrowser.open("https://www.cpuid.com/softwares/cpu-z.html")
+        self._sub_hdr.setToolTip(msg)
 
     def _apply_data(self, d: SystemInfoData) -> None:
         self._data = d
